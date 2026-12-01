@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
 import { createDatabase as createPostgres } from '../server/database-postgres.ts';
-import { createDatabase } from '../server/database.ts';
+import { createDatabase } from '../server/database-sqlserver.ts';
 import { importSnapshot, migrationTables, normalizedRows } from '../server/sqlserver-migration.ts';
 import { createSeed } from '../src/mocks/seed.ts';
 import { enrichInitialContent } from '../src/mocks/content.ts';

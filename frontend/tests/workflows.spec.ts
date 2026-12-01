@@ -1,8 +1,9 @@
 import { test, expect, type Page } from '@playwright/test';
 import { createDatabase } from '../server/database';
 import { scryptSync, randomBytes } from 'node:crypto';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createSeed } from '../src/mocks/seed';
+import { taskVersion } from '../src/shared/domain';
 
 const accounts = { tdv: 'tdv@quantrikpi.local', bgh: 'bgh@quantrikpi.local', gv: 'giangvien@quantrikpi.local', admin: 'admin@quantrikpi.local' };
 const testPassword = 'KiemThu!2026-Long';
@@ -14,8 +15,9 @@ test.beforeEach(async () => {
   const seed = createSeed();
   try {
     await db.transaction(async () => {
-      await db.writeStore(seed);
       await db.query('DELETE FROM {{sessions}}; DELETE FROM {{attempts}}; DELETE FROM {{credentials}};');
+      await db.query(`DELETE FROM [${db.schema}].[attachments]; DELETE FROM [${db.schema}].[task_attachments]`);
+      await db.writeStore(seed);
       for (const u of seed.users) { const salt = randomBytes(24).toString('hex'); const hash = scryptSync(testPassword, salt, 64).toString('hex'); await db.query('INSERT INTO {{credentials}}(user_id,salt,hash) VALUES(@arg1,@arg2,@arg3)', [u.id, salt, hash]); }
     });
   } finally { await db.close(); }
@@ -30,6 +32,236 @@ async function login(page: Page, account: keyof typeof accounts) {
 }
 async function logout(page: Page) { await page.locator('.sidebar').getByRole('button', { name: 'Đăng xuất' }).click(); await expect(page).toHaveURL(/login/); }
 async function confirm(page: Page) { await page.getByRole('button', { name: 'Xác nhận', exact: true }).click(); await expect(page.locator('.ant-modal-confirm')).toHaveCount(0); }
+
+test('Nhiệm vụ nhóm: giao nhóm, chia việc, thành viên nộp và nghiệm thu hai cấp', async ({ page }) => {
+  test.setTimeout(120_000);
+  await login(page, 'tdv'); await page.goto('/#/tasks');
+  await page.getByRole('button', { name: /Giao nhiệm vụ$/ }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('Kế hoạch đã duyệt', { exact: true }).click();
+  await page.getByText('Đổi mới học liệu và chương trình đào tạo', { exact: true }).last().click();
+  await dialog.getByLabel('Tên nhiệm vụ', { exact: true }).fill('Hội thảo nhóm E2E');
+  await dialog.getByLabel('Nội dung và yêu cầu công việc').fill('Tổ chức hội thảo khoa học');
+  await dialog.getByLabel('Sản phẩm bàn giao / tiêu chí nghiệm thu').fill('Báo cáo tổng kết hội thảo');
+  await dialog.getByLabel('Hình thức giao nhiệm vụ').click();
+  await page.getByText('Giao cho nhóm', { exact: true }).click();
+  await dialog.getByLabel('Tên nhóm thực hiện').fill('Nhóm hội thảo');
+  await dialog.getByLabel('Thành viên nhóm (gồm nhóm trưởng)').click();
+  await page.getByText('Lê Thu Hà', { exact: true }).last().click();
+  await page.getByText('Nguyễn Hoàng Long', { exact: true }).last().click();
+  await dialog.getByLabel('Thành viên nhóm (gồm nhóm trưởng)').press('Escape');
+  await dialog.getByLabel('Nhóm trưởng chịu trách nhiệm').click();
+  await page.getByText('Lê Thu Hà', { exact: true }).last().click();
+  await dialog.getByLabel('Hạn hoàn thành', { exact: true }).fill('2027-01-15');
+  await dialog.getByRole('button', { name: 'Giao nhiệm vụ', exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+  await logout(page); await login(page, 'gv'); await page.goto('/#/tasks');
+  const groupRow = page.locator('tr.ant-table-row').filter({ hasText: 'Hội thảo nhóm E2E' });
+  await groupRow.getByRole('button', { name: 'Chia nhiệm vụ', exact: true }).click();
+  await expect(dialog.getByText('Nhiệm vụ nhóm: Hội thảo nhóm E2E', { exact: true })).toBeVisible();
+  await dialog.getByLabel('Tên nhiệm vụ', { exact: true }).fill('Chuẩn bị tài liệu E2E');
+  await dialog.getByLabel('Nội dung và yêu cầu công việc').fill('Biên soạn tài liệu hội thảo');
+  await dialog.getByLabel('Sản phẩm bàn giao / tiêu chí nghiệm thu').fill('Bộ tài liệu hoàn chỉnh');
+  await dialog.getByLabel('Người thực hiện', { exact: true }).click();
+  await page.getByText('Nguyễn Hoàng Long', { exact: true }).last().click();
+  await dialog.getByLabel('Trọng số công việc').fill('2');
+  await dialog.getByRole('button', { name: 'Giao nhiệm vụ', exact: true }).click();
+  await expect(dialog).not.toBeVisible(); await page.reload();
+  let data = (await (await page.request.get('/api/session')).json()).data;
+  const group = data.tasks.find((t: { title: string }) => t.title === 'Hội thảo nhóm E2E');
+  const child = data.tasks.find((t: { title: string }) => t.title === 'Chuẩn bị tài liệu E2E');
+  expect(child.parentId).toBe(group.id); expect(child.weight).toBe(2);
+  const denied = await page.request.post('/api/commands', { data: { type: 'task.update', id: child.id, progress: 100, evidence: 'Sai quyền', submit: true } });
+  expect(denied.status()).toBe(400);
+  await page.request.post('/api/auth/login', { data: { email: 'long@quantrikpi.local', password: testPassword } });
+  const submitted = await page.request.post('/api/commands', { data: { type: 'task.update', id: child.id, progress: 100, evidence: 'Bộ tài liệu hoàn chỉnh', submit: true } });
+  expect(submitted.status()).toBe(200);
+  await page.request.post('/api/auth/login', { data: { email: accounts.gv, password: testPassword } });
+  await page.reload();
+  const childRow = page.locator('tr.ant-table-row').filter({ hasText: 'Chuẩn bị tài liệu E2E' }).filter({ hasText: 'Trọng số 2' });
+  await childRow.getByRole('button', { name: 'Nghiệm thu', exact: true }).click(); await confirm(page);
+  await groupRow.filter({ hasNotText: 'Trọng số' }).getByRole('button', { name: 'Cập nhật', exact: true }).click();
+  await expect(dialog.getByLabel('Tiến độ (%)')).toHaveValue('100');
+  await dialog.getByLabel('Mô tả minh chứng', { exact: true }).fill('Báo cáo tổng kết');
+  await dialog.getByRole('button', { name: 'Gửi nghiệm thu', exact: true }).click(); await expect(dialog).not.toBeVisible();
+  await logout(page); await login(page, 'tdv'); await page.goto('/#/tasks');
+  await groupRow.filter({ hasNotText: 'Trọng số' }).getByRole('button', { name: 'Nghiệm thu', exact: true }).click(); await confirm(page);
+  await page.reload(); data = (await (await page.request.get('/api/session')).json()).data;
+  expect(data.tasks.find((t: { id: string }) => t.id === group.id).status).toBe('accepted');
+  const db = createDatabase();
+  try {
+    const stored = await db.readStore();
+    expect(stored?.tasks.find(t => t.id === group.id)?.memberIds).toEqual(['gv', 'gv2']);
+    expect(stored?.tasks.find(t => t.id === child.id)?.parentId).toBe(group.id);
+  } finally { await db.close(); }
+  await expect(page.locator('h1')).toHaveText('Quản lý nhiệm vụ');
+  await expect(groupRow.filter({ hasNotText: 'Trọng số' })).toContainText('Đã nghiệm thu');
+  await page.screenshot({ path: 'artifacts/task-group-desktop.png', fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.screenshot({ path: 'artifacts/task-group-mobile.png', fullPage: true });
+});
+
+test('Giao OKR gồm nhiều KR lưu SQL, giữ nhóm và quyền theo người nhận', async ({ page }) => {
+  await login(page, 'tdv'); await page.goto('/#/performance');
+  await page.getByRole('button', { name: /Giao chỉ tiêu$/ }).click();
+  const dialog = page.getByRole('dialog').filter({ hasText: 'Giao chỉ tiêu mới' });
+  await dialog.getByRole('radio', { name: 'OKR · Mục tiêu và kết quả then chốt' }).check();
+  await dialog.getByRole('button', { name: 'Điền mẫu OKR học liệu số', exact: true }).click();
+  await dialog.getByLabel('Hạn hoàn thành OKR', { exact: true }).fill('2027-01-31');
+  for (const index of [1, 2]) {
+    const owner = dialog.getByLabel(`Người phụ trách KR${index}`, { exact: true });
+    await owner.fill('Lê Thu Hà');
+    await owner.press('Enter');
+  }
+  await dialog.getByRole('button', { name: 'Thêm kết quả then chốt', exact: true }).click();
+  await expect(dialog.getByLabel('Kết quả 3 cần đạt', { exact: true })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Bỏ kết quả 3', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Giao chỉ tiêu', exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+  await page.reload();
+  let data = (await (await page.request.get('/api/session')).json()).data;
+  const results = data.indicators.filter((i: { kind: string }) => i.kind === 'okr');
+  expect(results).toHaveLength(2);
+  expect(results[0].objectiveId).toBeTruthy(); expect(results[0].objectiveId).toBe(results[1].objectiveId);
+  expect(results.every((i: { due: string; objective: string }) => i.due === '2027-01-31' && i.objective === 'Nâng cao chất lượng học liệu số phục vụ giảng dạy')).toBe(true);
+  await page.getByRole('textbox', { name: 'Tìm kiếm', exact: true }).fill('Nâng cao chất lượng học liệu số');
+  await expect(page.locator('tbody tr.ant-table-row')).toHaveCount(2);
+  const invalid = await page.request.post('/api/commands', { data: { type: 'indicator.assign', objective: 'Thử giao sai phạm vi', period: 'Học kỳ I', due: '2027-01-31', results: [
+    { title: 'Hợp lệ', userId: 'gv', target: 1, unit: 'học phần', measurement: 'Biên bản' },
+    { title: 'Ngoài đơn vị', userId: 'gv3', target: 1, unit: 'học phần', measurement: 'Biên bản' },
+  ] } });
+  expect(invalid.status()).toBe(400);
+  data = (await (await page.request.get('/api/session')).json()).data;
+  expect(data.indicators.some((i: { title: string }) => i.title === 'Hợp lệ')).toBe(false);
+  await logout(page); await login(page, 'gv'); await page.goto('/#/performance');
+  await expect(page.getByRole('row').filter({ hasText: 'Hoàn thành bộ học liệu số được đơn vị xác nhận' })).toBeVisible();
+  await page.request.post('/api/auth/login', { data: { email: 'tdv.kt@quantrikpi.local', password: testPassword } });
+  data = (await (await page.request.get('/api/session')).json()).data;
+  expect(data.indicators.some((i: { objectiveId: string }) => i.objectiveId === results[0].objectiveId)).toBe(false);
+});
+
+test('Giao chỉ tiêu có mẫu thực tế, giữ người nhận và kỳ, lưu đúng yêu cầu', async ({ page }) => {
+  await login(page, 'tdv'); await page.goto('/#/performance');
+  await page.getByRole('button', { name: /Giao chỉ tiêu$/ }).click();
+  const dialog = page.getByRole('dialog').filter({ hasText: 'Giao chỉ tiêu mới' });
+  await dialog.getByLabel('Cán bộ / giảng viên được giao', { exact: true }).click();
+  await page.locator('.ant-select-item-option-content').filter({ hasText: 'Lê Thu Hà' }).click();
+  await dialog.getByLabel('Kỳ đánh giá (học kỳ / năm học)', { exact: true }).fill('Học kỳ I · Năm học 2026 – 2027');
+  await dialog.getByRole('button', { name: 'Chuyên môn · Chuyên đề', exact: true }).click();
+  await expect(dialog.getByLabel('Khối lượng được giao', { exact: true })).toHaveValue('2');
+  await dialog.getByRole('button', { name: 'Giảng dạy · Học liệu số', exact: true }).click();
+  await expect(dialog.getByLabel('Kỳ đánh giá (học kỳ / năm học)', { exact: true })).toHaveValue('Học kỳ I · Năm học 2026 – 2027');
+  await expect(dialog).toContainText('Lê Thu Hà');
+  await expect(dialog).toContainText('cần hoàn thành 4 học phần');
+  const fits = await dialog.evaluate(el => { const body = el.querySelector('.ant-modal-body')!; return body.scrollWidth <= body.clientWidth + 1; });
+  expect(fits).toBe(true);
+  await dialog.getByRole('button', { name: 'Giao chỉ tiêu', exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+  const data = (await (await page.request.get('/api/session')).json()).data;
+  const indicator = data.indicators.find((item: { title: string }) => item.title === 'Xây dựng học liệu số cho học phần');
+  expect(indicator).toMatchObject({ userId: 'gv', target: 4, unit: 'học phần', actual: 0, status: 'draft', period: 'Học kỳ I · Năm học 2026 – 2027' });
+  expect(indicator.measurement).toContain('biên bản xác nhận');
+});
+
+test('Nhiệm vụ gửi ảnh và PDF, tải lại và gửi nghiệm thu chỉ bằng tệp', async ({ page }) => {
+  await login(page, 'gv'); await page.goto('/#/tasks');
+  const row = page.getByRole('row').filter({ hasText: 'Xây dựng học liệu số môn Cơ sở dữ liệu' });
+  await row.getByRole('button', { name: 'Cập nhật', exact: true }).click();
+  const dialog = page.getByRole('dialog').filter({ hasText: 'Cập nhật tiến độ' });
+  await dialog.getByLabel('Tiến độ (%)', { exact: true }).fill('100');
+  await dialog.getByLabel('Mô tả minh chứng', { exact: true }).fill('');
+  await expect(dialog.getByRole('button', { name: 'Gửi nghiệm thu', exact: true })).toBeDisabled();
+  await dialog.locator('input[type=file]').setInputFiles([
+    { name: 'Ảnh nhiệm vụ.png', mimeType: 'image/png', buffer: readFileSync('public/branding/image1.png') },
+    { name: 'Báo cáo.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF') },
+  ]);
+  expect((await (await page.request.get('/api/tasks/t1/attachments')).json()).items).toHaveLength(0);
+  await dialog.getByLabel('Tiến độ (%)', { exact: true }).fill('50');
+  await expect(dialog.getByRole('button', { name: 'Gửi nghiệm thu', exact: true })).toBeDisabled();
+  await dialog.getByRole('button', { name: 'Lưu tiến độ', exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+  const files = (await (await page.request.get('/api/tasks/t1/attachments')).json()).items;
+  expect(files).toHaveLength(2);
+  const download = await page.request.get('/api/evidence/' + files.find((file: { name: string }) => file.name === 'Báo cáo.pdf').id);
+  expect(download.status()).toBe(200); expect((await download.body()).toString()).toContain('%PDF-1.4');
+  await page.reload();
+  await row.getByRole('button', { name: 'Cập nhật', exact: true }).click();
+  await expect(dialog.getByText('Ảnh nhiệm vụ.png', { exact: true })).toBeVisible();
+  await expect(dialog.getByLabel('Tiến độ (%)', { exact: true })).toHaveValue('50');
+  await expect(dialog.getByRole('button', { name: 'Gửi nghiệm thu', exact: true })).toBeDisabled();
+  await dialog.getByLabel('Tiến độ (%)', { exact: true }).fill('100');
+  await expect(dialog.getByRole('button', { name: 'Gửi nghiệm thu', exact: true })).toBeEnabled();
+  await dialog.getByRole('button', { name: 'Gửi nghiệm thu', exact: true }).click();
+  await expect(dialog).not.toBeVisible(); await expect(row).toContainText('Chờ nghiệm thu');
+  const rejected = await page.request.post('/api/tasks/t1/result', { multipart: { actual: '100', evidence: '', files: { name: 'x.txt', mimeType: 'text/plain', buffer: Buffer.from('test') } } });
+  expect(rejected.status()).toBe(409);
+  await page.request.post('/api/auth/login', { data: { email: 'tdv.kt@quantrikpi.local', password: testPassword } });
+  expect((await page.request.get('/api/tasks/t1/attachments')).status()).toBe(404);
+  expect((await page.request.get('/api/evidence/' + files[0].id)).status()).toBe(404);
+});
+
+test('Kết quả có hướng dẫn đơn vị rõ ràng, gửi ảnh/PDF, xem lại và trình minh chứng bằng tệp', async ({ page }) => {
+  await login(page, 'gv'); await page.goto('/#/performance');
+  let row = page.getByRole('row').filter({ hasText: 'Học phần có học liệu số' });
+  await row.getByRole('button', { name: 'Cập nhật', exact: true }).click();
+  const dialog = page.getByRole('dialog').filter({ hasText: 'Cập nhật kết quả thực hiện' });
+  await expect(dialog).toContainText('Mục tiêu được giao: 4 học phần.');
+  await expect(dialog).toContainText('đã đạt 2 học phần thì nhập 2');
+  await dialog.getByRole('spinbutton', { name: 'Kết quả thực hiện (học phần)', exact: true }).fill('3');
+  await expect(dialog).toContainText('đạt 75% mục tiêu');
+  await dialog.getByLabel('Mô tả minh chứng / tài liệu đối chiếu', { exact: true }).fill('');
+  await dialog.locator('input[type=file]').setInputFiles([
+    { name: 'Ảnh minh chứng.png', mimeType: 'image/png', buffer: readFileSync('public/branding/image1.png') },
+    { name: 'Biên bản.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF') },
+  ]);
+  await expect(dialog).toContainText('Ảnh minh chứng.png');
+  expect((await (await page.request.get('/api/indicators/i1/attachments')).json()).items).toHaveLength(0);
+  await page.screenshot({ path: 'artifacts/indicator-result-upload-form.png', fullPage: true });
+  await dialog.getByRole('button', { name: 'Lưu thông tin', exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+  await expect(page.getByText('Đã lưu kết quả và minh chứng.', { exact: true })).toBeVisible();
+  expect((await (await page.request.get('/api/indicators/i1/attachments')).json()).items).toHaveLength(2);
+  await page.reload(); await row.getByRole('button', { name: 'Xem chi tiết', exact: true }).click();
+  const drawer = page.getByRole('dialog', { name: 'Hồ sơ chi tiết' });
+  await expect(drawer.getByRole('img', { name: 'Minh chứng: Ảnh minh chứng.png', exact: true })).toBeVisible();
+  const downloadPromise = page.waitForEvent('download');
+  await drawer.getByRole('link', { name: 'Tải xuống Biên bản.pdf', exact: true }).click();
+  expect((await downloadPromise).suggestedFilename()).toBe('Biên bản.pdf');
+  await page.screenshot({ path: 'artifacts/indicator-file-evidence.png', fullPage: true });
+  await drawer.getByRole('button', { name: /^(Đóng|Close)$/ }).click(); await expect(drawer).not.toBeVisible();
+  await logout(page); await login(page, 'tdv'); await page.goto('/#/performance');
+  row = page.getByRole('row').filter({ hasText: 'Học phần có học liệu số' });
+  await row.getByRole('button', { name: 'Trình duyệt', exact: true }).click(); await confirm(page);
+  await expect(row).toContainText('Chờ phê duyệt');
+});
+
+test('Tải lại dữ liệu lấy cập nhật từ tài khoản khác, giữ bộ lọc và dữ liệu khi lỗi mạng', async ({ page, request }) => {
+  await login(page, 'bgh'); await page.goto('/#/tasks');
+  const title = 'Xây dựng học liệu số môn Cơ sở dữ liệu';
+  const search = page.getByRole('textbox', { name: 'Tìm kiếm', exact: true });
+  await search.fill(title);
+  const row = page.getByRole('row').filter({ hasText: title });
+  await expect(row).toContainText('65%');
+  expect((await request.post('/api/auth/login', { data: { email: accounts.gv, password: testPassword } })).status()).toBe(200);
+  expect((await request.post('/api/commands', { data: { type: 'task.update', id: 't1', progress: 78, evidence: 'Cập nhật từ một tài khoản khác', submit: false } })).status()).toBe(200);
+  await page.getByRole('button', { name: 'Tải lại dữ liệu', exact: true }).click();
+  await expect(row).toContainText('78%');
+  await expect(search).toHaveValue(title);
+  await expect(page.getByText('Đã tải dữ liệu mới nhất.', { exact: true })).toBeVisible();
+  await page.route('**/api/session', route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ message: 'Máy chủ tạm thời không sẵn sàng.' }) }), { times: 1 });
+  await page.getByRole('button', { name: 'Tải lại dữ liệu', exact: true }).click();
+  await expect(page.getByText('Máy chủ tạm thời không sẵn sàng.', { exact: true })).toBeVisible();
+  await expect(row).toContainText('78%');
+  await expect(search).toHaveValue(title);
+});
+
+test('Tải lại dữ liệu đưa về đăng nhập khi phiên đã hết hạn', async ({ page }) => {
+  await login(page, 'gv'); await page.goto('/#/tasks');
+  await page.route('**/api/session', route => route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ message: 'Phiên đăng nhập đã kết thúc.' }) }), { times: 1 });
+  await page.getByRole('button', { name: 'Tải lại dữ liệu', exact: true }).click();
+  await expect(page).toHaveURL(/login/);
+  await expect(page.getByLabel('Email đăng nhập')).toBeVisible();
+});
 
 test('Ma trận quyền lưu, áp dụng phía máy chủ và khôi phục mặc định', async ({ page }) => {
   await login(page, 'admin'); await page.goto('/#/roles');
@@ -132,13 +364,45 @@ test('Luồng xuyên suốt ba vai trò với dữ liệu được lưu', async 
   await page.getByLabel('Sản phẩm bàn giao / tiêu chí nghiệm thu', { exact: true }).fill('Bộ bài giảng hoàn chỉnh có xác nhận của bộ môn.');
   await page.getByLabel('Người thực hiện', { exact: true }).click(); await page.getByText('Lê Thu Hà', { exact: true }).last().click();
   await page.getByLabel('Hạn hoàn thành').fill('2026-12-20');
-  await page.getByRole('button', { name: 'Lưu thông tin' }).click();
+  await page.getByRole('button', { name: 'Thêm đầu việc', exact: true }).click();
+  await page.getByLabel('Đầu việc 1', { exact: true }).fill('Soạn nội dung học liệu');
+  await page.getByRole('button', { name: 'Thêm đầu việc', exact: true }).click();
+  await page.getByLabel('Đầu việc 2', { exact: true }).fill('Rà soát minh chứng');
+  await page.getByRole('button', { name: 'Thêm đầu việc', exact: true }).click();
+  await page.getByRole('button', { name: 'Bỏ đầu việc 3', exact: true }).click();
+  await page.getByLabel('Hạn hoàn thành').fill('2028-01-01');
+  await page.getByRole('dialog').getByRole('button', { name: 'Giao nhiệm vụ', exact: true }).click();
+  await expect(page.getByText('Ngày phải nằm trong thời gian của kế hoạch.', { exact: true })).toBeVisible();
+  await page.getByLabel('Hạn hoàn thành').fill('2026-12-20');
+  await page.getByRole('dialog').locator('.ant-modal-body').evaluate(element => element.scrollTo(0, 0));
+  await page.getByRole('dialog').screenshot({ path: 'artifacts/task-assignment-desktop.png' });
+  await page.getByRole('dialog').getByRole('button', { name: 'Giao nhiệm vụ', exact: true }).click();
   await logout(page); await login(page, 'gv');
   await page.goto('/#/tasks');
   row = page.getByRole('row').filter({ hasText: 'Nhiệm vụ kiểm thử tích hợp' });
   await row.getByRole('button', { name: 'Cập nhật' }).click();
-  await page.getByLabel('Tiến độ (%)').fill('100');
-  await page.getByLabel('Tham chiếu minh chứng').fill('Biên bản kiểm thử hoàn thành');
+  await page.getByRole('checkbox', { name: 'Soạn nội dung học liệu', exact: true }).check();
+  await expect(page.getByLabel('Tiến độ (%)')).toHaveValue('50');
+  await expect(page.getByLabel('Tiến độ (%)')).toHaveAttribute('readonly', '');
+  await page.getByRole('button', { name: 'Lưu tiến độ', exact: true }).click();
+  await expect(page.getByRole('dialog')).not.toBeVisible();
+  await page.reload();
+  row = page.getByRole('row').filter({ hasText: 'Nhiệm vụ kiểm thử tích hợp' });
+  await expect(row).toContainText('1/2 đầu việc');
+  await row.getByRole('button', { name: 'Cập nhật' }).click();
+  await expect(page.getByRole('checkbox', { name: 'Soạn nội dung học liệu', exact: true })).toBeChecked();
+  await expect(page.getByLabel('Tiến độ (%)')).toHaveValue('50');
+  await page.getByLabel('Mô tả minh chứng', { exact: true }).fill('Biên bản kiểm thử hoàn thành');
+  await expect(page.getByRole('button', { name: 'Gửi nghiệm thu', exact: true })).toBeDisabled();
+  await expect(page.getByText('Hoàn tất tất cả đầu việc trong checklist.', { exact: true })).toBeVisible();
+  await page.getByRole('checkbox', { name: 'Rà soát minh chứng', exact: true }).check();
+  await expect(page.getByRole('dialog')).toContainText('Đã hoàn thành 2/2 đầu việc');
+  await expect(page.getByLabel('Tiến độ (%)')).toHaveValue('100');
+  await expect(page.getByRole('button', { name: 'Gửi nghiệm thu', exact: true })).toBeEnabled();
+  await page.setViewportSize({ width: 375, height: 812 });
+  await expect(page.getByRole('checkbox', { name: 'Rà soát minh chứng', exact: true })).toBeVisible();
+  await page.screenshot({ path: 'artifacts/task-checklist-mobile.png', fullPage: true });
+  await page.setViewportSize({ width: 1440, height: 1050 });
   await page.getByRole('button', { name: 'Gửi nghiệm thu', exact: true }).click();
   await expect(row).toContainText('Chờ nghiệm thu');
   await logout(page); await login(page, 'tdv'); await page.goto('/#/tasks');
@@ -146,7 +410,47 @@ test('Luồng xuyên suốt ba vai trò với dữ liệu được lưu', async 
   await row.getByRole('button', { name: 'Nghiệm thu', exact: true }).click(); await confirm(page);
   await page.reload();
   await expect(page.getByRole('row').filter({ hasText: 'Nhiệm vụ kiểm thử tích hợp' })).toContainText('Đã nghiệm thu');
+  await expect(page.getByRole('row').filter({ hasText: 'Nhiệm vụ kiểm thử tích hợp' })).toContainText('2/2 đầu việc');
   expect(errors).toEqual([]);
+});
+
+test('Chỉnh sửa và xóa nhiệm vụ đúng quyền, giữ minh chứng và chặn ghi đè', async ({ page }) => {
+  await login(page, 'tdv'); await page.goto('/#/tasks');
+  const originalTitle = 'Xây dựng học liệu số môn Cơ sở dữ liệu';
+  let row = page.getByRole('row').filter({ hasText: originalTitle });
+  await row.getByRole('button', { name: 'Chỉnh sửa', exact: true }).click();
+  const dialog = page.getByRole('dialog').filter({ hasText: 'Chỉnh sửa nhiệm vụ' });
+  await expect(dialog.getByRole('combobox', { name: /Kế hoạch đã duyệt/ })).toBeDisabled();
+  await dialog.getByLabel('Tên nhiệm vụ', { exact: true }).fill('Học liệu đã chỉnh sửa');
+  await dialog.getByRole('button', { name: 'Lưu thay đổi', exact: true }).click();
+  await expect(dialog).not.toBeVisible(); await page.reload();
+  row = page.getByRole('row').filter({ hasText: 'Học liệu đã chỉnh sửa' });
+  await expect(row).toContainText('65%');
+  const task = (await (await page.request.get('/api/session')).json()).data.tasks.find((item: { id: string }) => item.id === 't1');
+  const staleEdit = { type: 'task.edit', id: task.id, version: taskVersion(task), value: { title: 'Ghi đè cũ', planId: task.planId, assigneeId: task.assigneeId, due: task.due, description: task.description, expectedOutput: task.expectedOutput } };
+  await logout(page); await login(page, 'gv'); await page.goto('/#/tasks');
+  row = page.getByRole('row').filter({ hasText: 'Học liệu đã chỉnh sửa' });
+  await expect(row.getByRole('button', { name: 'Chỉnh sửa', exact: true })).toHaveCount(0);
+  await expect(row.getByRole('button', { name: 'Xóa', exact: true })).toHaveCount(0);
+  expect((await page.request.post('/api/commands', { data: staleEdit })).status()).toBe(400);
+  expect((await page.request.post('/api/tasks/t1/result', { multipart: { actual: '70', evidence: 'Kết quả đang làm', files: { name: 'ket-qua.txt', mimeType: 'text/plain', buffer: Buffer.from('Noi dung minh chung') } } })).status()).toBe(200);
+  await logout(page); await login(page, 'tdv'); await page.goto('/#/tasks');
+  expect((await page.request.post('/api/commands', { data: staleEdit })).status()).toBe(400);
+  row = page.getByRole('row').filter({ hasText: 'Học liệu đã chỉnh sửa' });
+  await row.getByRole('button', { name: 'Xóa', exact: true }).click();
+  await page.locator('.ant-modal-confirm').getByRole('button', { name: 'Hủy', exact: true }).click();
+  await expect(row).toBeVisible();
+  await row.getByRole('button', { name: 'Xóa', exact: true }).click();
+  await page.locator('.ant-modal-confirm').getByRole('button', { name: 'Xóa nhiệm vụ', exact: true }).click();
+  await expect(row).toHaveCount(0); await page.reload(); await expect(row).toHaveCount(0);
+  const db = createDatabase();
+  try {
+    const stored = (await db.readStore()).tasks.find((item: { id: string }) => item.id === 't1');
+    expect(stored.deletedAt).toBeTruthy(); expect(stored.progress).toBe(70);
+    expect((await db.query(`SELECT id FROM [${db.schema}].[task_attachments] WHERE indicator_id=@arg1`, ['t1'])).rows).toHaveLength(1);
+  } finally { await db.close(); }
+  await logout(page); await login(page, 'gv');
+  expect((await page.request.get('/api/tasks/t1/attachments')).status()).toBe(404);
 });
 
 test('Quản trị viên sửa tài khoản và bị chặn đường dẫn nghiệp vụ', async ({ page }) => {
@@ -323,13 +627,16 @@ test('Từ chối nguồn gửi khác trang và giới hạn nhập sai liên ti
 
 test('Không tải được cơ sở dữ liệu hoặc tệp tài khoản từ máy chủ giao diện', async ({ request }) => {
   const dir = process.env.API_DATA_DIR!.split(/[\\/]/).at(-1);
+  const credentialFile = `${process.env.API_DATA_DIR}/tai-khoan-ban-dau.txt`;
+  // The relational test launcher seeds credentials directly, without creating this file.
+  if (!existsSync(credentialFile)) writeFileSync(credentialFile, testPassword, { flag: 'wx' });
   // SQL Server no longer creates a SQLite file in the E2E data directory.
   writeFileSync(`${process.env.API_DATA_DIR}/postgres-settings.json`, JSON.stringify({ password: testPassword }), { flag: 'wx' });
   const paths = [`.data/${dir}/tai-khoan-ban-dau.txt`, `.data/${dir}/postgres-settings.json`];
   if (existsSync('.env.local')) paths.push('.env.local');
   for (const path of paths) {
     const response = await request.get(`/${path}`);
-    expect(response.status()).toBe(403);
+    expect(response.status(), `Private fixture must be blocked: ${path}`).toBe(403);
     expect(await response.text()).not.toContain(testPassword);
   }
 });

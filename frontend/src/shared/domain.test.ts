@@ -1,7 +1,40 @@
 import { describe, expect, it } from 'vitest';
 import { createSeed } from '../mocks/seed';
-import { canVisit, defaultAccess, hasPermission, execute, visibleIndicators, visiblePlans, visibleTasks, type Role } from './domain';
+import { canVisit, checklistProgress, taskSubmissionIssues, taskVersion, defaultAccess, hasPermission, execute, indicatorDisplayStatus, indicatorPercent, visibleIndicators, visiblePlans, visibleTasks, type Role } from './domain';
 import { enrichInitialContent } from '../mocks/content';
+
+it('chỉ tiêu gần đạt không hiển thị 100% hoặc đạt mục tiêu trước ngưỡng thực tế', () => {
+  const indicator = { status: 'draft' as const, actual: 5, target: 5.01 };
+  expect(indicatorPercent(5, 5.01)).toBe(99.8);
+  expect(indicatorPercent(99.999, 100)).toBeLessThan(100);
+  expect(indicatorDisplayStatus(indicator)).toBe('working');
+  expect(indicatorDisplayStatus({ ...indicator, actual: 5.01 })).toBe('target_reached');
+  expect(indicatorDisplayStatus({ ...indicator, status: 'submitted' })).toBe('submitted');
+  expect(indicatorDisplayStatus({ ...indicator, status: 'published' })).toBe('published');
+});
+
+describe('Giao OKR theo mục tiêu và kết quả then chốt', () => {
+  const result = { title: 'Học phần được nghiệm thu', userId: 'gv', target: 4, unit: 'học phần', measurement: 'Biên bản nghiệm thu học liệu.' };
+  const command = { type: 'indicator.assign' as const, objective: 'Nâng cao học liệu số', period: 'Học kỳ I', due: '2027-01-31', results: [result, { ...result, title: 'Học phần có ngân hàng câu hỏi' }] };
+  it('giao các KR cùng mã mục tiêu, có hạn, khởi tạo từ 0 và ghi lịch sử riêng', () => {
+    const seed = createSeed(); const next = execute(seed, 'tdv', command);
+    const created = next.indicators.filter(i => !seed.indicators.some(old => old.id === i.id));
+    expect(created).toHaveLength(2);
+    expect(new Set(created.map(i => i.objectiveId)).size).toBe(1);
+    expect(created.every(i => i.kind === 'okr' && i.objective === command.objective && i.due === command.due && i.actual === 0 && i.status === 'draft')).toBe(true);
+    expect(next.logs.length - seed.logs.length).toBe(2);
+  });
+  it('chặn ngoài đơn vị, sai hạn/số lượng và không lưu dở một phần OKR', () => {
+    const seed = createSeed(); const before = structuredClone(seed);
+    expect(() => execute(seed, 'tdv', { ...command, results: [result, { ...result, userId: 'gv3' }] })).toThrow('phạm vi');
+    expect(seed).toEqual(before);
+    expect(() => execute(seed, 'gv', command)).toThrow('quyền');
+    expect(() => execute(seed, 'tdv', { ...command, due: '2027-02-30' })).toThrow('hạn');
+    expect(() => execute(seed, 'tdv', { ...command, results: [] })).toThrow('1 đến 5');
+    expect(() => execute(seed, 'tdv', { ...command, results: Array(6).fill(result) })).toThrow('1 đến 5');
+    expect(() => execute(seed, 'tdv', { ...command, results: [{ ...result, target: 0 }] })).toThrow('dương');
+  });
+});
 
 describe('Ma trận quyền cấu hình', () => {
   it('lưu quyền, thu hồi thao tác và ghi nhận trước/sau', () => {
@@ -73,6 +106,105 @@ describe('Phạm vi dữ liệu và đường dẫn', () => {
     const s = createSeed(); s.users.find(u => u.id === 'tdv')!.active = false; const u = s.users.find(u => u.id === 'tdv')!;
     expect(canVisit(u, 'dashboard')).toBe(false); expect(visibleTasks(s, u)).toEqual([]);
     expect(() => execute(s, 'tdv', { type: 'plan.submit', id: 'p4' })).toThrow('khóa');
+  });
+});
+
+describe('Checklist nhiệm vụ', () => {
+  it('sửa nội dung giữ tiến độ/checklist, chặn đổi phân công khi đã bắt đầu và chặn dữ liệu cũ', () => {
+    let s = execute(createSeed(), 'tdv', { type: 'task.create', value: { title: 'Thử sửa', planId: 'p1', assigneeId: 'gv', due: '2026-12-01', description: 'Nội dung', expectedOutput: 'Kết quả', checklist: ['Soạn', 'Kiểm tra'] } });
+    const initial = s.tasks[0];
+    const value = { title: 'Tên đã chỉnh', planId: initial.planId, assigneeId: initial.assigneeId, due: initial.due, description: 'Nội dung đã chỉnh', expectedOutput: 'Kết quả' };
+    s = execute(s, 'gv', { type: 'task.update', id: initial.id, progress: 0, evidence: 'Bài đang làm', submit: false, completedChecklistIds: [initial.checklist![0].id] });
+    const task = s.tasks[0];
+    const edit = { type: 'task.edit' as const, id: task.id, version: taskVersion(task), value };
+    expect(() => execute(s, 'gv', edit)).toThrow('quyền');
+    expect(() => execute(s, 'tdv2', edit)).toThrow('phạm vi');
+    expect(() => execute(s, 'tdv', { ...edit, version: taskVersion(initial) })).toThrow('tải lại');
+    expect(() => execute(s, 'tdv', { ...edit, value: { ...value, assigneeId: 'gv2' } })).toThrow('đã bắt đầu');
+    expect(() => execute(s, 'tdv', { ...edit, value: { ...value, checklist: ['Mục mới'] } })).toThrow('checklist');
+    const next = execute(s, 'tdv', edit);
+    expect(next.tasks[0].title).toBe(value.title);
+    expect(next.tasks[0].progress).toBe(50);
+    expect(next.tasks[0].evidence).toBe(task.evidence);
+    expect(next.tasks[0].checklist).toEqual(task.checklist);
+  });
+  it('xóa mềm giữ hồ sơ, loại khỏi phạm vi xem và chặn xóa nhiệm vụ đang nghiệm thu', () => {
+    const s = createSeed(); const task = s.tasks.find(task => task.id === 't1')!;
+    const command = { type: 'task.delete' as const, id: task.id, version: taskVersion(task) };
+    expect(() => execute(s, 'gv', command)).toThrow('quyền');
+    expect(() => execute(s, 'tdv', { ...command, version: 'old' })).toThrow('tải lại');
+    const next = execute(s, 'tdv', command);
+    expect(next.tasks.length).toBe(s.tasks.length);
+    expect(next.tasks.find(item => item.id === task.id)!.deletedAt).toBeTruthy();
+    expect(visibleTasks(next, next.users.find(user => user.id === 'gv')!).some(item => item.id === task.id)).toBe(false);
+    expect(next.logs[0].action).toBe('task.delete');
+    expect(() => execute(next, 'tdv', command)).toThrow('phạm vi');
+    const review = { ...s, tasks: s.tasks.map(item => item.id === task.id ? { ...item, status: 'review' as const } : item) };
+    expect(() => execute(review, 'tdv', { ...command, version: taskVersion(review.tasks.find(item => item.id === task.id)!) })).toThrow('nghiệm thu');
+  });
+  const create = () => execute(createSeed(), 'tdv', { type: 'task.create', value: {
+    title: 'Nhiệm vụ có checklist', planId: 'p1', assigneeId: 'gv', due: '2026-12-01',
+    description: 'Biên soạn học liệu', expectedOutput: 'Bộ học liệu', checklist: ['  Soạn nội dung  ', 'Rà soát minh chứng'],
+  } });
+  it('tạo ID riêng, chuẩn hóa nội dung và khởi tạo chưa hoàn thành', () => {
+    const s = create(); const list = s.tasks[0].checklist!;
+    expect(list.map(item => item.title)).toEqual(['Soạn nội dung', 'Rà soát minh chứng']);
+    expect(list.every(item => !item.completed)).toBe(true);
+    expect(new Set(list.map(item => item.id)).size).toBe(2);
+  });
+  it('lưu, bỏ đánh dấu và bảo toàn checklist khi cập nhật không truyền lựa chọn', () => {
+    let s = create(); const task = s.tasks[0]; const first = task.checklist![0].id;
+    const update = { type: 'task.update' as const, id: task.id, progress: 50, evidence: '', submit: false };
+    s = execute(s, 'gv', { ...update, completedChecklistIds: [first] });
+    expect(s.tasks[0].checklist!.map(item => item.completed)).toEqual([true, false]);
+    s = execute(s, 'gv', update);
+    expect(s.tasks[0].checklist![0].completed).toBe(true);
+    s = execute(s, 'gv', { ...update, completedChecklistIds: [] });
+    expect(s.tasks[0].checklist!.every(item => !item.completed)).toBe(true);
+    expect(task.checklist!.every(item => !item.completed)).toBe(true);
+  });
+  it('không cho gửi nghiệm thu khi còn đầu việc chưa xong', () => {
+    const s = create(); const task = s.tasks[0];
+    const command = { type: 'task.update' as const, id: task.id, progress: 100, evidence: 'Bài hoàn thành', submit: true };
+    expect(() => execute(s, 'gv', command)).toThrow('checklist');
+    const next = execute(s, 'gv', { ...command, completedChecklistIds: task.checklist!.map(item => item.id) });
+    expect(next.tasks[0].status).toBe('review');
+  });
+  it('máy chủ tự tính tiến độ và ghi nhật ký đúng dù khách gửi % khác', () => {
+    let s = create(); const task = s.tasks[0];
+    const command = { type: 'task.update' as const, id: task.id, progress: 99, evidence: '', submit: false };
+    s = execute(s, 'gv', { ...command, completedChecklistIds: [task.checklist![0].id] });
+    expect(s.tasks[0].progress).toBe(50);
+    expect(s.logs[0].detail).toContain('Tiến độ 50%');
+    s = execute(s, 'gv', { ...command, progress: 0, completedChecklistIds: task.checklist!.map(item => item.id), evidence: 'Bài hoàn thành', submit: true });
+    expect(s.tasks[0].progress).toBe(100);
+    expect(s.tasks[0].status).toBe('review');
+    expect(() => execute(s, 'gv', { ...command, progress: 10 })).toThrow('không cho phép');
+    s = execute(s, 'tdv', { type: 'task.review', id: task.id, accepted: false, reason: 'Cần bổ sung nội dung' });
+    s = execute(s, 'gv', { ...command, completedChecklistIds: [] });
+    expect(s.tasks[0].progress).toBe(0);
+    expect(s.tasks[0].status).toBe('revision');
+  });
+  it('không làm tròn checklist chưa xong lên 100% và phân biệt lưu với nộp', () => {
+    const items = Array.from({ length: 30 }, (_, index) => ({ id: String(index), title: 'Đầu việc', completed: index < 29 }));
+    expect(checklistProgress(items)).toBe(96.7);
+    expect(taskSubmissionIssues(100, '', false)).toEqual(['Bổ sung mô tả kết quả hoặc ít nhất một tệp minh chứng.']);
+    expect(taskSubmissionIssues(100, '', true)).toEqual([]);
+    expect(taskSubmissionIssues(50, 'Đã gần hoàn thiện', false)).toEqual(['Tiến độ phải đạt 100%.']);
+  });
+  it('chặn ID giả, trùng ID và cập nhật nhiệm vụ ngoài quyền', () => {
+    const s = create(); const task = s.tasks[0];
+    const command = { type: 'task.update' as const, id: task.id, progress: 50, evidence: '', submit: false };
+    expect(() => execute(s, 'gv', { ...command, completedChecklistIds: ['fake-id'] })).toThrow('checklist');
+    const id = task.checklist![0].id;
+    expect(() => execute(s, 'gv', { ...command, completedChecklistIds: [id, id] })).toThrow('checklist');
+    expect(() => execute(s, 'gv3', { ...command, completedChecklistIds: [id] })).toThrow('phạm vi');
+  });
+  it('chặn checklist quá dài và mục trống', () => {
+    const value = { title: 'Thử checklist', planId: 'p1', assigneeId: 'gv', due: '2026-12-01', description: 'Nội dung', expectedOutput: 'Kết quả' };
+    for (const checklist of [[' '], ['a'.repeat(201)], Array(31).fill('Đầu việc')]) {
+      expect(() => execute(createSeed(), 'tdv', { type: 'task.create', value: { ...value, checklist } })).toThrow('Checklist');
+    }
   });
 });
 
@@ -182,5 +314,66 @@ describe('KPI và quản trị', () => {
     const s = execute(initial, 'admin', { type: 'user.save', value: { ...tdv, role: 'GV' } });
     expect(canVisit(s.users.find(u => u.id === 'tdv')!, 'plans')).toBe(false);
     expect(() => execute(s, 'tdv', { type: 'plan.submit', id: 'p4' })).toThrow('quyền');
+  });
+});
+
+
+describe('Nhiệm vụ nhóm và phân công thực tế', () => {
+  const value = { title: 'Tổ chức hội thảo', planId: 'p1', assigneeId: 'gv', due: '2027-01-15', startDate: '2026-11-01', description: 'Tổ chức hội thảo khoa học', expectedOutput: 'Biên bản và tài liệu', teamName: 'Nhóm hội thảo', memberIds: ['gv', 'gv2'] };
+  function setup() {
+    const store = execute(createSeed(), 'tdv', { type: 'task.create', value });
+    const group = store.tasks[0];
+    const child = { title: 'Chuẩn bị tài liệu', planId: group.planId, parentId: group.id, assigneeId: 'gv2', due: '2027-01-10', description: 'Soạn tài liệu', expectedOutput: 'Tệp tài liệu', weight: 2 };
+    return { store, group, child };
+  }
+  it('nhóm trưởng chia việc, thành viên nộp, nhóm trưởng duyệt rồi cấp trên nghiệm thu nhóm', () => {
+    const { store, group, child } = setup();
+    let next = execute(store, 'gv', { type: 'task.create', value: child });
+    const childId = next.tasks[0].id;
+    next = execute(next, 'gv2', { type: 'task.update', id: childId, progress: 50, evidence: 'Bn nhp', submit: false });
+    expect(next.tasks.find(t => t.id === group.id)?.progress).toBe(50);
+    expect(() => execute(next, 'gv', { type: 'task.update', id: group.id, progress: 100, evidence: 'Tng hp', submit: true })).toThrow();
+    next = execute(next, 'gv2', { type: 'task.update', id: childId, progress: 100, evidence: 'Ti liu hon tt', submit: true });
+    expect(() => execute(next, 'tdv', { type: 'task.review', id: childId, accepted: true })).toThrow();
+    next = execute(next, 'gv', { type: 'task.review', id: childId, accepted: false, reason: 'B sung ni dung' });
+    next = execute(next, 'gv2', { type: 'task.update', id: childId, progress: 100, evidence: ' b sung', submit: true });
+    next = execute(next, 'gv', { type: 'task.review', id: childId, accepted: true });
+    next = execute(next, 'gv', { type: 'task.update', id: group.id, progress: 0, evidence: 'Bo co tng hp', submit: true });
+    expect(next.tasks.find(t => t.id === group.id)?.progress).toBe(100);
+    expect(() => execute(next, 'gv', { type: 'task.create', value: child })).toThrow();
+    next = execute(next, 'tdv', { type: 'task.review', id: group.id, accepted: true });
+    expect(next.tasks.find(t => t.id === group.id)?.status).toBe('accepted');
+    expect(visibleTasks(next, next.users.find(u => u.id === 'gv2')!).some(t => t.id === group.id)).toBe(true);
+    expect(visibleTasks(next, next.users.find(u => u.id === 'gv3')!).some(t => t.id === group.id)).toBe(false);
+  });
+  it('chặn ngoài nhóm, tự giao cho nhóm trưởng, sai hạn và sửa việc của người khác', () => {
+    const { store, group, child } = setup();
+    expect(() => execute(store, 'gv2', { type: 'task.create', value: child })).toThrow();
+    expect(() => execute(store, 'gv', { type: 'task.create', value: { ...child, assigneeId: 'gv3' } })).toThrow();
+    expect(() => execute(store, 'gv', { type: 'task.create', value: { ...child, assigneeId: 'gv' } })).toThrow();
+    expect(() => execute(store, 'gv', { type: 'task.create', value: { ...child, due: '2027-02-01' } })).toThrow();
+    expect(() => execute(store, 'gv', { type: 'task.create', value: { ...child, weight: 0 } })).toThrow();
+    expect(() => execute(store, 'gv2', { type: 'task.update', id: group.id, progress: 100, evidence: 'Sai quyn', submit: false })).toThrow();
+    const next = execute(store, 'gv', { type: 'task.create', value: child });
+    expect(() => execute(next, 'gv', { type: 'task.update', id: next.tasks[0].id, progress: 100, evidence: '', submit: false })).toThrow();
+    expect(() => execute(next, 'tdv', { type: 'task.delete', id: group.id, version: taskVersion(next.tasks.find(t => t.id === group.id)!) })).toThrow();
+  });
+  it('tổng hợp theo trọng số và tính lại sau xóa mềm việc con', () => {
+    const { store, group, child } = setup();
+    let next = execute(store, 'gv', { type: 'task.create', value: child });
+    const first = next.tasks[0].id;
+    next = execute(next, 'gv', { type: 'task.create', value: { ...child, title: 'Hu cn', weight: 1 } });
+    const second = next.tasks[0];
+    next = execute(next, 'gv2', { type: 'task.update', id: first, progress: 60, evidence: '', submit: false });
+    expect(next.tasks.find(t => t.id === group.id)?.progress).toBe(40);
+    next = execute(next, 'gv', { type: 'task.delete', id: second.id, version: taskVersion(second) });
+    expect(next.tasks.find(t => t.id === group.id)?.progress).toBe(60);
+    expect(next.tasks.find(t => t.id === second.id)?.deletedAt).toBeTruthy();
+  });
+  it('nhóm phải có thành viên hợp lệ và không thể nộp nhóm chưa chia việc', () => {
+    expect(() => execute(createSeed(), 'tdv', { type: 'task.create', value: { ...value, memberIds: ['gv'] } })).toThrow();
+    expect(() => execute(createSeed(), 'tdv', { type: 'task.create', value: { ...value, memberIds: ['gv', 'gv3'] } })).toThrow();
+    const { store, group } = setup();
+    expect(() => execute(store, 'gv', { type: 'task.update', id: group.id, progress: 100, evidence: 'Kt qu', submit: true })).toThrow();
   });
 });

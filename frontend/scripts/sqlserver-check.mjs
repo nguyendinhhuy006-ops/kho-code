@@ -1,4 +1,4 @@
-import { createDatabase } from '../server/database.ts';
+import { createDatabase } from '../server/database-sqlserver.ts';
 const db = createDatabase();
 try {
   const result = await db.query('SELECT DB_NAME() AS database_name, CONVERT(varchar(30),SERVERPROPERTY(\'ProductVersion\')) AS version');

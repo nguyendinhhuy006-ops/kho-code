@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createDatabase as createPostgres } from '../server/database-postgres.ts';
-import { createDatabase } from '../server/database.ts';
+import { createDatabase } from '../server/database-sqlserver.ts';
 import { importSnapshot, migrationTables } from '../server/sqlserver-migration.ts';
 
 // Stop the PostgreSQL API before running, so no writes occur after the snapshot.

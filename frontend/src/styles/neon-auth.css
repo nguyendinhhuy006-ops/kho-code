@@ -1,0 +1,10 @@
+.neon-auth-page { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: #f4f7fb; }
+.neon-auth-card { width: min(100%, 440px); box-shadow: 0 16px 45px #17395b16; }
+.neon-auth-card .ant-card-body { padding: 36px; }
+.neon-auth-kicker { color: #087e62; font-size: 11px; font-weight: 700; letter-spacing: 1.3px; }
+.neon-auth-alert { margin: 18px 0; }
+.neon-auth-user { display: grid; gap: 10px; padding: 16px 0; }
+.neon-auth-user .ant-btn { margin-top: 8px; }
+.neon-auth-back { margin-top: 18px; text-align: center; }
+.neon-auth-note { margin: 20px 0 0 !important; font-size: 11px; text-align: center; }
+@media (max-width: 520px) { .neon-auth-page { padding: 14px; }.neon-auth-card .ant-card-body { padding: 24px; } }

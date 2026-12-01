@@ -4,12 +4,28 @@ import { mkdirSync, mkdtempSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
-import { createDatabase } from '../server/database.ts';
+import { createDatabase } from '../server/database-sqlserver.ts';
+import { createSeed } from '../src/mocks/seed.ts';
+import { randomBytes, scryptSync } from 'node:crypto';
+import { migrateToRelational } from '../server/relational-migration.ts';
 
 // Retain the isolated database for inspection; never touch the application database.
 mkdirSync(resolve('.data'), { recursive: true });
 const dataDir = mkdtempSync(resolve('.data/api-v1-'));
 const schema = `test_api_${Date.now()}_${process.pid}`;
+if (process.env.TEST_RELATIONAL === '1') {
+  const db = createDatabase(undefined, schema);
+  try {
+    await db.initialize();
+    const seed = createSeed();
+    await db.writeStore(seed);
+    for (const user of seed.users) {
+      const salt = randomBytes(24).toString('hex');
+      await db.setCredential(user.id, salt, scryptSync('KiemThu!2026-Long', salt, 64).toString('hex'));
+    }
+    await migrateToRelational(db, { targetSchema: `${schema}_data`, archiveSchema: `${schema}_old`, backupDirectory: '.data/backups' });
+  } finally { await db.close(); }
+}
 const probe = createServer(); probe.listen(0, '127.0.0.1'); await once(probe, 'listening');
 const port = probe.address().port; await new Promise(r => probe.close(r));
 const child = spawn(process.execPath, ['server/index.ts'], { env: { ...process.env, NODE_ENV: 'test', DATABASE_SCHEMA: schema, API_PORT: String(port), API_DATA_DIR: dataDir }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -77,6 +93,62 @@ try {
     fetch(`http://127.0.0.1:${otherPort}${draftPath}`, { method: 'PATCH', headers: { cookie: tdv, 'Content-Type': 'application/json' }, body: JSON.stringify({ version, title: 'Worker two' }) }),
   ]);
   assert.deepEqual(concurrent.map(r => r.status).sort(), [200, 409]);
+  if (process.env.TEST_RELATIONAL === '1') {
+    const relationalDb = createDatabase(undefined, schema);
+    try {
+      const info = await relationalDb.storageInfo();
+      assert.equal(info.mode, 'relational');
+      await relationalDb.query(`UPDATE [${info.schema}].[KeHoach] SET TenKeHoach=@arg1 WHERE MaKeHoach=@arg2`, ['Changed directly in SQL', draft.id]);
+      const sqlChanged = await request(draftPath, tdv);
+      assert.equal(sqlChanged.body.item.title, 'Changed directly in SQL');
+      const webChanged = await request(draftPath, tdv, 'PATCH', { version: sqlChanged.body.item.version, title: 'Changed through API' });
+      assert.equal(webChanged.status, 200);
+      assert.equal((await relationalDb.query(`SELECT TenKeHoach FROM [${info.schema}].[KeHoach] WHERE MaKeHoach=@arg1`, [draft.id])).rows[0].TenKeHoach, 'Changed through API');
+      console.log('Relational API: PASS — SQL edit visible through API and API edit persisted to relational table.');
+    } finally { await relationalDb.close(); }
+  }
+  const gv = await login('giangvien@quantrikpi.local');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
+  const pdf = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF');
+  const upload = async (cookie, indicatorId, files, extraHeaders = {}, actual = 3) => {
+    const form = new FormData(); form.append('actual', String(actual)); form.append('evidence', '');
+    for (const file of files) form.append('files', new Blob([file.content]), file.name);
+    const response = await fetch(`${base}/api/indicators/${indicatorId}/result`, { method: 'POST', headers: { ...(cookie ? { cookie } : {}), ...extraHeaders }, body: form });
+    return { status: response.status, body: await response.json() };
+  };
+  assert.equal((await upload(null, 'i1', [])).status, 401);
+  assert.equal((await upload(gv, 'i4', [])).status, 404);
+  assert.equal((await upload(gv, 'i1', [], { origin: 'https://untrusted.example' })).status, 403);
+  const saved = await upload(gv, 'i1', [{ name: 'Ảnh học liệu.png', content: png }, { name: 'Biên bản.pdf', content: pdf }]);
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.equal(saved.body.data.indicators.find(item => item.id === 'i1').actual, 3);
+  const attachmentList = await request('/api/indicators/i1/attachments', tdv);
+  assert.equal(attachmentList.status, 200); assert.equal(attachmentList.body.items.length, 2);
+  assert.ok(attachmentList.body.items.some(file => file.name === 'Ảnh học liệu.png'));
+  const image = attachmentList.body.items.find(file => file.mimeType === 'image/png');
+  const imageResponse = await fetch(`${base}/api/evidence/${image.id}`, { headers: { cookie: gv } });
+  assert.equal(imageResponse.status, 200); assert.match(imageResponse.headers.get('content-disposition'), /^attachment;/);
+  assert.deepEqual(Buffer.from(await imageResponse.arrayBuffer()), png);
+  const preview = await fetch(`${base}/api/evidence/${image.id}?preview=1`, { headers: { cookie: bgh } });
+  assert.equal(preview.status, 200); assert.match(preview.headers.get('content-disposition'), /^inline;/);
+  assert.equal((await request(`/api/evidence/${image.id}`, other)).status, 404);
+  assert.equal((await request(`/api/evidence/${image.id}`)).status, 401);
+  assert.equal((await upload(gv, 'i1', [{ name: 'fake.png', content: Buffer.from('Not an image') }], {}, 8)).status, 400);
+  assert.equal((await upload(gv, 'i1', [{ name: 'program.exe', content: png }])).status, 400);
+  assert.equal((await upload(gv, 'i1', [{ name: 'oversize.txt', content: Buffer.alloc(3 * 1024 * 1024 + 1, 65) }])).status, 413);
+  assert.equal((await upload(gv, 'i1', Array.from({ length: 6 }, (_, n) => ({ name: `${n}.png`, content: png })))).status, 400);
+  assert.equal((await request('/api/indicators/i1/attachments', gv)).body.items.length, 2);
+  assert.equal((await request('/api/session', gv)).body.data.indicators.find(item => item.id === 'i1').actual, 3);
+  const quotaUploads = await Promise.all([0, 1].map(batch => upload(gv, 'i1', Array.from({ length: 4 }, (_, n) => ({ name: `quota-${batch}-${n}.png`, content: png })))));
+  assert.deepEqual(quotaUploads.map(result => result.status), [200, 200]);
+  assert.equal((await request('/api/indicators/i1/attachments', gv)).body.items.length, 10);
+  assert.equal((await upload(gv, 'i1', [{ name: 'exceeds-quota.png', content: png }], {}, 99)).status, 400);
+  assert.equal((await request('/api/session', gv)).body.data.indicators.find(item => item.id === 'i1').actual, 3);
+  assert.equal((await request('/api/commands', tdv, 'POST', { type: 'indicator.submit', id: 'i1' })).status, 200);
+  assert.equal((await upload(gv, 'i1', [{ name: 'late.png', content: png }])).status, 409);
+  assert.equal((await request('/api/commands', bgh, 'POST', { type: 'indicator.review', id: 'i1', published: true })).status, 200);
+  assert.equal((await request('/api/indicators/i1/attachments', bgh)).body.items.length, 10);
+  console.log('Evidence API: PASS — PNG/PDF and Unicode names, exact binary download, visibility/auth/origin, spoof/size/count rejection, atomic result, file-only evidence submission and publication.');
   // A failed login returns 401 but must commit the throttle counters.
   for (let n = 0; n < 10; n++) assert.equal((await request('/api/auth/login', null, 'POST', { email: 'missing@quantrikpi.local', password: 'wrong-password' })).status, 401);
   assert.equal((await request('/api/auth/login', null, 'POST', { email: 'missing@quantrikpi.local', password: 'wrong-password' })).status, 429);
